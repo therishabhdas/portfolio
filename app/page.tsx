@@ -1,4 +1,5 @@
 import Galaxy from "@/components/Galaxy";
+import TextEye from "@/components/TextEye";
 
 export default function Home() {
   return (
@@ -10,7 +11,8 @@ export default function Home() {
         opacity={0.9}
         className="absolute inset-0"
       /> */}
-      <Galaxy className="absolute inset-0" />
+      <TextEye />
+      {/* <Galaxy className="absolute inset-0" /> */}
     </main>
   );
 }

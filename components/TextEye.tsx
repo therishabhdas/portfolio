@@ -4,70 +4,583 @@ import { useEffect, useRef } from "react";
 import type { CSSProperties } from "react";
 
 /**
- * A giant eye made entirely of text.
- * All text is drawn once into offscreen layers (build); each frame only composites
- * those layers, so it stays smooth. Fills its parent: give the parent a size, e.g.
+ * A giant ASCII-art eye that fills its parent (give the parent a size).
+ * The eye is shaded into a grid of characters on the CPU; WebGL expands the grid with a
+ * glyph atlas and a radial bulge warp, so characters are bigger near the eye and smaller at the edges.
  *   <div style={{ position: 'fixed', inset: 0 }}><TextEye /></div>
  */
 
-type Ctx = CanvasRenderingContext2D;
-type Pt = [number, number];
-type SzFn = (t: number, k: number, x: number, y: number) => number;
-type ColFn = (t: number, k: number, x: number, y: number) => string;
-type Layer = {
-  c: HTMLCanvasElement;
-  x: Ctx;
-  w: number;
-  h: number;
-  ox: number;
-  oy: number;
-  ok?: boolean;
+/* ===================== ASCII eye core (pure, no DOM) ===================== */
+const RAMP = " .`',:;-~\"_^!ilI+=<>?rcvunxzjftLCJUYXZO0Qoahkbdpqwm*#MW&8%B@$";
+const EXTRA = "|/\\()[]{}1";
+const ATLAS: string = Array.from(new Set(RAMP + EXTRA)).join("");
+const NR = RAMP.length;
+const ix = (c: string) => ATLAS.indexOf(c);
+const clamp = (x: number, a = 0, b = 1) => (x < a ? a : x > b ? b : x);
+const sstep = (a: number, b: number, x: number) => {
+  const t = clamp((x - a) / (b - a));
+  return t * t * (3 - 2 * t);
 };
-type Built = {
-  bg: Layer;
-  scl: Layer;
-  upT: Layer;
-  loT: Layer;
-  rimU: Layer;
-  rimL: Layer;
-  lashO: Layer;
-  lashC: Layer;
-  bands: Layer[];
-  limb: Layer;
-  glow: Layer;
-  pup: Layer;
-  vig: CanvasGradient;
-  IS: number;
-  PS: number;
-  R: number;
+const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+const dens = (b: number) => {
+  const k = Math.round(b * (NR - 1));
+  return k < 0 ? 0 : k >= NR ? NR - 1 : k;
 };
-
-const FAM = "ui-monospace,Menlo,Consolas,monospace";
-const BG = "#04050a";
-const TAU = Math.PI * 2;
-const M = 24;
-const TXT =
-  "everything is language the darkness carries meaning we become what we believe wonder is a form of intelligence every ending begins somewhere the observer and the observed are one silence dreams every thought leaves a trace in the light shadows only prove the presence of light the hidden becomes clear beneath every surface lies another sky ";
-const IW = [
-  "darkness carries meaning ",
-  "wonder is a form of ",
-  "we become what we believe ",
-  "every ending begins somewhere ",
-  "observer and observed are one ",
-];
-
-const H1 = (i: number) => {
+const IB = ix("|"),
+  IS_ = ix("/"),
+  IBS = ix("\\"),
+  ID = ix("-"),
+  IT = ix("~"),
+  IE = ix("="),
+  IAT = ix("@");
+const IO = ix("o"),
+  IST = ix("*"),
+  IHS = ix("#"),
+  IDOT = ix("."),
+  ISEMI = ix(";"),
+  I1 = ix("1"),
+  IPL = ix("+");
+const dirChar = (a0: number) => {
+  const a = ((a0 % Math.PI) + Math.PI) % Math.PI;
+  return a < Math.PI / 8 || a > (7 * Math.PI) / 8
+    ? ID
+    : a < (3 * Math.PI) / 8
+      ? IBS
+      : a < (5 * Math.PI) / 8
+        ? IB
+        : IS_;
+};
+const hash = (i: number) => {
   const x = Math.sin(i * 127.1 + 311.7) * 43758.5453;
   return x - Math.floor(x);
 };
-const rot = (i: number) => TXT.slice((i * 37) % TXT.length) + TXT;
 
-// ---------- eye geometry (units of A, v is down) ----------
+// eye geometry: u across the eye width (-1..1), v vertical (units of A, down is +)
+let EX = 1.5;
 const S_ = (u: number) => Math.max(0, 1 - u * u);
-const oU = (u: number) => -0.5 * Math.pow(S_(u), 0.75); // open upper lid
-const oL = (u: number) => 0.36 * Math.pow(S_(u), 0.85); // open lower lid
-const cL = (u: number) => 0.2 * Math.pow(S_(u), 0.85); // closed lid line
-const browY = (u: number) => -0.74 - 0.15 * (1 - u * u) + 0.06 * u;
+const oU = (u: number) => -0.56 * Math.pow(S_(u + 0.2 * S_(u)), 0.8) - 0.07 * u; // open upper lid
+const oL = (u: number) =>
+  0.34 * Math.pow(S_(u - 0.12 * S_(u)), 0.95) - 0.07 * u; // open lower lid
+const cL = (u: number) => 0.18 * Math.pow(S_(u), 0.9) - 0.07 * u; // closed lid line
+const browY = (u: number) => -0.95 - 0.12 * (1 - u * u) + 0.07 * u;
+
+// bulge warp: radial map screen->grid; grid cells are uniform, so on screen they are bigger near the eye centre
+const D0 = 0.62,
+  D1 = 1.25,
+  RK = 1.3;
+const rhoOf = (r: number) => {
+  const x = Math.min(r / RK, 1);
+  return (
+    D0 * r +
+    (D1 - D0) *
+      (r <= RK ? RK * (x * x * x - 0.5 * x * x * x * x) : r - 0.5 * RK)
+  );
+};
+const dOf = (r: number) => {
+  const x = Math.min(r / RK, 1);
+  return D0 + (D1 - D0) * (x * x * (3 - 2 * x));
+};
+const invRho = (rho: number) => {
+  const rk = rhoOf(RK);
+  if (rho >= rk) return RK + (rho - rk) / D1;
+  let r = rho / D0;
+  for (let i = 0; i < 8; i++) r -= (rhoOf(r) - rho) / dOf(r);
+  return Math.max(0, r);
+};
+
+type Grid = {
+  cols: number;
+  rows: number;
+  n: number;
+  q0x: number;
+  q0y: number;
+  UX: Float32Array;
+  U: Float32Array;
+  V: Float32Array;
+  CSX: Float32Array;
+  CSY: Float32Array;
+  HH: Float32Array;
+  H2: Float32Array;
+  N1: Float32Array;
+  N2: Float32Array;
+  RR: Float32Array;
+  VIG: Float32Array;
+  out: Uint8Array;
+};
+type St = {
+  t: number;
+  op: number;
+  iu: number;
+  iv: number;
+  sx: number;
+  sy: number;
+  dil: number;
+};
+
+function makeGrid(
+  W: number,
+  H: number,
+  A: number,
+  ex: number,
+  cx: number,
+  cy: number,
+  cw: number,
+  ch: number,
+): Grid {
+  EX = ex;
+  const Aw = A * ex;
+  const fwd = (x: number, y: number): [number, number] => {
+    const dx = x - cx,
+      dy = y - cy,
+      r = Math.hypot(dx, dy) / Aw,
+      k = r > 1e-6 ? rhoOf(r) / r : D0;
+    return [cx + dx * k, cy + dy * k];
+  };
+  let mnx = 1e9,
+    mny = 1e9,
+    mxx = -1e9,
+    mxy = -1e9;
+  const acc = (x: number, y: number) => {
+    const q = fwd(x, y);
+    mnx = Math.min(mnx, q[0]);
+    mxx = Math.max(mxx, q[0]);
+    mny = Math.min(mny, q[1]);
+    mxy = Math.max(mxy, q[1]);
+  };
+  for (let x = 0; x <= W; x += 6) {
+    acc(x, 0);
+    acc(x, H);
+  }
+  for (let y = 0; y <= H; y += 6) {
+    acc(0, y);
+    acc(W, y);
+  }
+  const q0x = mnx - cw,
+    q0y = mny - ch,
+    cols = Math.ceil((mxx - mnx) / cw) + 3,
+    rows = Math.ceil((mxy - mny) / ch) + 3,
+    n = cols * rows;
+  const g: Grid = {
+    cols,
+    rows,
+    n,
+    q0x,
+    q0y,
+    UX: new Float32Array(n),
+    U: new Float32Array(n),
+    V: new Float32Array(n),
+    CSX: new Float32Array(n),
+    CSY: new Float32Array(n),
+    HH: new Float32Array(n),
+    H2: new Float32Array(n),
+    N1: new Float32Array(n),
+    N2: new Float32Array(n),
+    RR: new Float32Array(n),
+    VIG: new Float32Array(n),
+    out: new Uint8Array(n * 4),
+  };
+  const vn = (x: number, y: number, s: number) => {
+    const xi = Math.floor(x),
+      yi = Math.floor(y),
+      fx = x - xi,
+      fy = y - yi,
+      a = hash(xi * 57 + yi * 131 + s),
+      b = hash((xi + 1) * 57 + yi * 131 + s),
+      c = hash(xi * 57 + (yi + 1) * 131 + s),
+      d = hash((xi + 1) * 57 + (yi + 1) * 131 + s),
+      sx = fx * fx * (3 - 2 * fx),
+      sy = fy * fy * (3 - 2 * fy);
+    return lerp(lerp(a, b, sx), lerp(c, d, sx), sy);
+  };
+  const fbm = (x: number, y: number, s: number) =>
+    0.55 * vn(x, y, s) +
+    0.28 * vn(x * 2.1, y * 2.1, s + 7) +
+    0.17 * vn(x * 4.3, y * 4.3, s + 13);
+  for (let j = 0; j < rows; j++)
+    for (let i = 0; i < cols; i++) {
+      const k = j * cols + i,
+        qx = q0x + (i + 0.5) * cw,
+        qy = q0y + (j + 0.5) * ch,
+        dx = qx - cx,
+        dy = qy - cy,
+        rho = Math.hypot(dx, dy) / Aw;
+      const r = invRho(rho),
+        f = rho > 1e-6 ? r / rho : 1 / D0,
+        X = cx + dx * f,
+        Y = cy + dy * f;
+      g.UX[k] = (X - cx) / A;
+      g.U[k] = (X - cx) / Aw;
+      g.V[k] = (Y - cy) / A;
+      const sc = 0.5 * (dOf(r) + (r > 1e-6 ? rho / r : D0));
+      g.CSX[k] = cw / sc / Aw;
+      g.CSY[k] = ch / sc / A;
+      g.HH[k] = hash(k * 1.7 + 3);
+      g.H2[k] = hash(k * 2.9 + 11);
+      g.N1[k] = fbm(g.UX[k] * 1.6 + 5, g.V[k] * 1.6 + 9, 1);
+      g.N2[k] = fbm(g.UX[k] * 0.9 + 21, g.V[k] * 0.9 + 3, 5);
+      g.RR[k] = Math.hypot(g.UX[k], g.V[k]);
+      g.VIG[k] =
+        1 -
+        0.6 *
+          sstep(
+            0.55,
+            1.15,
+            Math.hypot(((X - W / 2) / W) * 1.5, ((Y - H / 2) / H) * 1.2),
+          );
+    }
+  return g;
+}
+
+let CR = 0,
+  CG = 0,
+  CB = 0,
+  CI = 0;
+function hsv(h0: number, s: number, v: number) {
+  const h = (((h0 % 360) + 360) % 360) / 60,
+    c = v * s,
+    x = c * (1 - Math.abs((h % 2) - 1)),
+    m = v - c;
+  let r: number, g: number, b: number;
+  if (h < 1) {
+    r = c;
+    g = x;
+    b = 0;
+  } else if (h < 2) {
+    r = x;
+    g = c;
+    b = 0;
+  } else if (h < 3) {
+    r = 0;
+    g = c;
+    b = x;
+  } else if (h < 4) {
+    r = 0;
+    g = x;
+    b = c;
+  } else if (h < 5) {
+    r = x;
+    g = 0;
+    b = c;
+  } else {
+    r = c;
+    g = 0;
+    b = x;
+  }
+  CR = (r + m) * 255;
+  CG = (g + m) * 255;
+  CB = (b + m) * 255;
+}
+const setc = (r: number, g: number, b: number, i: number) => {
+  CR = r;
+  CG = g;
+  CB = b;
+  CI = i;
+};
+
+const NL = 34;
+const lash = {
+  bv: new Float32Array(NL),
+  dx: new Float32Array(NL),
+  dy: new Float32Array(NL),
+  ui: new Float32Array(NL),
+  len: new Float32Array(NL),
+  curl: new Float32Array(NL),
+  ang: new Float32Array(NL),
+};
+for (let i = 0; i < NL; i++) {
+  lash.ui[i] = -0.96 + ((i + 0.5) * 1.92) / NL + (hash(i + 5) - 0.5) * 0.02;
+  lash.len[i] =
+    (0.12 + 0.11 * hash(i)) * (0.55 + 0.45 * Math.sqrt(S_(lash.ui[i])));
+  lash.curl[i] = (0.25 + 0.5 * hash(i + 99)) * (lash.ui[i] < 0 ? -1 : 1);
+}
+
+function prepare(st: St) {
+  // per-frame: lash positions follow the moving lid
+  for (let i = 0; i < NL; i++) {
+    const u = lash.ui[i],
+      S = Math.sqrt(S_(u)),
+      oUv = oU(u) + 0.45 * st.iv * S;
+    lash.bv[i] = cL(u) + (oUv - cL(u)) * st.op;
+    const sg = u < 0 ? -1 : 1,
+      a = -Math.PI / 2 + u * 0.8 + (1 - st.op) * 1.75 * sg;
+    lash.ang[i] = a;
+    lash.dx[i] = Math.cos(a);
+    lash.dy[i] = Math.sin(a);
+  }
+}
+function lashHit(u: number, v: number, cs: number) {
+  const i0 = Math.floor(((u + 0.96) / 1.92) * NL);
+  for (let d = -1; d <= 1; d++) {
+    const i = i0 + d;
+    if (i < 0 || i >= NL) continue;
+    const wxv = (u - lash.ui[i]) * EX,
+      wy = v - lash.bv[i],
+      dx = lash.dx[i],
+      dy = lash.dy[i],
+      len = lash.len[i];
+    const t = wxv * dx + wy * dy;
+    if (t < 0 || t > len) continue;
+    const perp = -wxv * dy + wy * dx,
+      ex = (lash.curl[i] * t * t) / len;
+    if (Math.abs(perp - ex) < 0.5 * cs + 0.004)
+      return dirChar(lash.ang[i] + (lash.curl[i] * t) / len);
+  }
+  return -1;
+}
+function veinAt(u: number, v: number) {
+  for (let s = -1; s <= 1; s += 2) {
+    const wx = (u - s) * EX,
+      rr = Math.hypot(wx, v);
+    if (
+      rr > 0.14 &&
+      rr < 0.85 &&
+      Math.abs(Math.sin(Math.atan2(v, wx) * 6 + 3 * Math.sin(rr * 11 + s))) <
+        0.06
+    )
+      return true;
+  }
+  return false;
+}
+function skinB(ux: number, u: number, v: number) {
+  const nx = ux / 2.6,
+    ny = (v + 0.05) / 1.8,
+    n2 = nx * nx + ny * ny,
+    nz = Math.sqrt(Math.max(0, 1 - n2 * 0.8));
+  let s = 0.2 + 0.34 * clamp(-0.42 * nx - 0.5 * ny + 0.75 * nz);
+  const dEye = Math.hypot(u, (v + 0.12) * 1.5);
+  s -= 0.2 * Math.exp(-Math.pow((dEye - 0.62) / 0.42, 2));
+  s +=
+    0.16 *
+    Math.exp(-Math.pow((v - (browY(u) + 0.16)) / 0.1, 2)) *
+    sstep(1.05, 0.5, Math.abs(u));
+  s -=
+    0.26 *
+    Math.exp(
+      -Math.pow((v - (oU(u) - 0.17 * Math.pow(S_(u), 0.7))) / 0.022, 2),
+    ) *
+    sstep(1, 0.85, Math.abs(u));
+  s += 0.1 * Math.exp(-Math.pow((v - (oL(u) + 0.22)) / 0.08, 2));
+  s -=
+    0.14 *
+    Math.exp(-Math.pow((v - (oL(u) + 0.1)) / 0.025, 2)) *
+    sstep(1, 0.8, Math.abs(u));
+  return clamp(s, 0, 1);
+}
+
+// shade one cell -> writes CR/CG/CB/CI
+function shade(g: Grid, i: number, st: St) {
+  const ux = g.UX[i],
+    u = g.U[i],
+    v = g.V[i],
+    csy = g.CSY[i],
+    h = g.HH[i],
+    h2 = g.H2[i],
+    S = S_(u),
+    au = Math.abs(u);
+  const oUv = oU(u) + 0.45 * st.iv * Math.sqrt(S),
+    oLv = oL(u),
+    cLv = cL(u);
+  const upv = cLv + (oUv - cLv) * st.op,
+    lov = cLv + (oLv - cLv) * st.op;
+  if (au < 1 && v > upv && v < lov) {
+    // ---- the eyeball
+    const nx = u / 1.05,
+      ny = (v - 0.02) / 0.8,
+      nz = Math.sqrt(Math.max(0, 1 - nx * nx - ny * ny));
+    const lam = clamp(-0.3 * nx - 0.42 * ny + 0.85 * nz);
+    let b = 0.14 + 0.86 * Math.pow(lam, 0.9);
+    b *=
+      (0.4 + 0.6 * sstep(0, 0.2, v - upv)) *
+      (0.7 + 0.3 * sstep(0, 0.09, lov - v)) *
+      (0.5 + 0.5 * sstep(1.0, 0.7, au));
+    b +=
+      0.1 *
+      Math.pow(
+        Math.max(0, Math.sin((ux * 0.8 - v * 0.7) * 3 - st.t * 0.7)),
+        8,
+      ) *
+      lam; // wet shimmer
+    const dx = (ux - st.iu) / st.sx,
+      dy = (v - st.iv) / st.sy,
+      rr = Math.hypot(dx, dy) / 0.5;
+    if (rr < 1) {
+      const rp = 0.34 + 0.1 * st.dil;
+      const cl = Math.hypot(dx + 0.3, dy + 0.34);
+      if (cl < 0.075) {
+        setc(255, 255, 255, IAT);
+        return;
+      } // catchlight
+      if (cl < 0.13) {
+        setc(190, 240, 255, IO);
+        return;
+      }
+      if (Math.hypot(dx - 0.28, dy - 0.32) < 0.06) {
+        setc(120, 170, 200, IST);
+        return;
+      }
+      if (rr < rp) {
+        setc(10 + 8 * h2, 18 + 10 * h2, 40 + 20 * h2, h > 0.82 ? IDOT : 0);
+        return;
+      } // pupil
+      const ang = Math.atan2(dy, dx),
+        rn = (rr - rp) / (1 - rp);
+      const f1 =
+          0.5 + 0.5 * Math.sin(ang * 38 + Math.sin(ang * 5 + rn * 7) * 2.2),
+        f2 = 0.5 + 0.5 * Math.sin(ang * 17 - rn * 9 + 1.7);
+      let bI =
+        0.42 +
+        0.5 * f1 * (0.6 + 0.4 * f2) +
+        0.28 * sstep(0.3, 0, Math.abs(rn - 0.1));
+      bI *=
+        (1 - 0.8 * sstep(0.78, 1, rn)) *
+        (0.65 + 0.35 * lam) *
+        (0.45 + 0.55 * sstep(0, 0.2, v - upv));
+      hsv(
+        lerp(38, 205, sstep(0.05, 0.95, rn)) + 14 * f2,
+        0.92 - 0.25 * sstep(0.5, 1, rn),
+        clamp(0.35 + bI),
+      );
+      CI = bI > 0.52 ? dirChar(ang) : rn > 0.88 ? IHS : dens(bI * 0.95); // radial fibres use direction characters
+      if (rn > 0.9) {
+        CR *= 0.5;
+        CG *= 0.55;
+      }
+      return;
+    }
+    if (u < -0.8) {
+      const c = sstep(-0.8, -0.95, u);
+      setc(
+        lerp(230, 225, c),
+        lerp(235, 100, c) * (0.5 + 0.5 * b),
+        lerp(245, 115, c) * (0.5 + 0.5 * b),
+        dens(0.45 + 0.5 * b + (h - 0.5) * 0.15),
+      );
+      return;
+    } // tear duct
+    const l = clamp(b),
+      red = au > 0.55 ? sstep(0.55, 1, au) * 0.35 : 0;
+    setc(
+      lerp(30, 238, l) + 60 * red * l,
+      lerp(36, 240, l) - 60 * red * l,
+      lerp(52, 248, l) - 70 * red * l,
+      dens(0.1 + 0.82 * l + (h - 0.5) * 0.14),
+    );
+    if (l > 0.25 && veinAt(u, v)) setc(205, 60, 70, h > 0.5 ? IT : ISEMI); // veins
+    return;
+  }
+  const rt = Math.max(0.03, 0.9 * csy); // ---- lid rims
+  if (au < 1.03) {
+    if (v <= upv && upv - v < rt * 1.2) {
+      setc(255, 225, 205, dens(0.78 + 0.2 * h));
+      return;
+    }
+    if (v >= lov && v - lov < rt) {
+      setc(225, 120, 130, h > 0.5 ? ID : IT);
+      return;
+    }
+  }
+  if (au < 1 && v < upv + 0.05 && v > upv - 0.4) {
+    // ---- lashes
+    const lc = lashHit(u, v, csy);
+    if (lc >= 0) {
+      setc(238, 214, 195, lc);
+      return;
+    }
+  }
+  const bt =
+      0.105 *
+      (1 - 0.55 * Math.min(1, au)) *
+      (0.55 + 0.45 * Math.sqrt(S_(au * 0.9))),
+    bd = v - browY(u);
+  if (au < 1.12 && Math.abs(bd) < bt) {
+    // ---- eyebrow strokes
+    const c = 1 - Math.abs(bd) / bt,
+      sl = ((browY(u + 0.02) - browY(u - 0.02)) / 0.04) * 1.5;
+    let ci =
+      h < 0.5
+        ? sl < -0.25
+          ? IS_
+          : sl > 0.25
+            ? IBS
+            : ID
+        : h < 0.78
+          ? ID
+          : h < 0.9
+            ? IT
+            : IE;
+    if (c > 0.55 && h2 > 0.6) ci = IHS;
+    setc(120 + 80 * c * h2, 98 + 62 * c * h2, 84 + 50 * c * h2, ci);
+    return;
+  }
+  // ---- skin of the face fading into a flowing ASCII field
+  const rr = g.RR[i],
+    n1 = g.N1[i],
+    n2 = g.N2[i],
+    mf = Math.hypot(ux * 0.6, (v + 0.05) * 0.8),
+    fm = 1 - sstep(0.85, 1.55, mf);
+  const flow = 0.5 + 0.5 * Math.sin(6.2832 * n1 * 1.5 + st.t * 0.3 + rr * 1.2),
+    ripple = 0.5 + 0.5 * Math.sin(rr * 7 - st.t * 0.9);
+  let bb = 0.07 + 0.2 * flow * (0.6 + 0.4 * ripple) + 0.1 * Math.exp(-rr * 0.9);
+  const tw = (h * 91.7 + st.t * 0.07 * (1 + h2)) % 1,
+    spark = tw < 0.012;
+  if (spark) bb += 0.5;
+  const sk = clamp(skinB(ux, u, v) + (h - 0.5) * 0.1, 0, 1),
+    fb = lerp(bb, sk, fm);
+  hsv(
+    lerp(205 + 50 * n2, 22 + 12 * sk, fm),
+    lerp(0.75, 0.42 - 0.15 * sk, fm),
+    clamp(lerp(0.2 + 0.7 * bb, 0.1 + 0.5 * sk, fm)),
+  );
+  CI =
+    spark && fm < 0.5
+      ? h2 > 0.5
+        ? I1
+        : IPL
+      : dens(fb * (0.55 + 0.4 * (1 - fm)));
+}
+
+/* ===================== WebGL renderer + React component ===================== */
+const FAM = "'DejaVu Sans Mono',Menlo,Consolas,'Liberation Mono',monospace";
+const ACOLS = 16,
+  AROWS = 8,
+  GW = 16,
+  GH = 32; // glyph atlas: 16x8 slots of 16x32 px (256x256)
+
+const VERT = "attribute vec2 aPos;void main(){gl_Position=vec4(aPos,0.0,1.0);}";
+const FRAG = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform vec2 uRes; uniform vec2 uEye; uniform vec2 uQ0; uniform vec2 uCell; uniform vec2 uGrid;
+uniform float uAw; uniform vec3 uW;
+uniform sampler2D uCells; uniform sampler2D uAtlas;
+void main(){
+  vec2 p = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
+  vec2 d = p - uEye;
+  float r = length(d) / uAw;
+  float x = min(r / uW.z, 1.0);
+  float rho = uW.x * r + (uW.y - uW.x) * (r <= uW.z ? uW.z * (x*x*x - 0.5*x*x*x*x) : r - 0.5 * uW.z);
+  float k = r > 0.00001 ? rho / r : uW.x;
+  vec2 g = (uEye + d * k - uQ0) / uCell;
+  vec2 id = floor(g);
+  vec2 f = g - id;
+  if (id.x < 0.0 || id.y < 0.0 || id.x >= uGrid.x || id.y >= uGrid.y) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
+  vec2 t = (id + 0.5) / uGrid;
+  vec4 c = texture2D(uCells, t);
+  float idx = floor(c.a * 255.0 + 0.5);
+  float row = floor(idx / 16.0);
+  float col = idx - row * 16.0;
+  vec2 uv = (vec2(col, row) + clamp(f, 0.03, 0.97)) / vec2(16.0, 8.0);
+  float cov = texture2D(uAtlas, uv).r;
+  vec2 ox = vec2(1.0 / uGrid.x, 0.0); vec2 oy = vec2(0.0, 1.0 / uGrid.y);
+  vec3 halo = texture2D(uCells, t + ox).rgb + texture2D(uCells, t - ox).rgb + texture2D(uCells, t + oy).rgb + texture2D(uCells, t - oy).rgb;
+  gl_FragColor = vec4(c.rgb * (cov * 1.1 + 0.035) + halo * 0.035, 1.0);
+}`;
+
+const c8 = (x: number) => (x < 0 ? 0 : x > 255 ? 255 : x | 0);
+const dim = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
 
 export default function TextEye({
   className,
@@ -79,677 +592,221 @@ export default function TextEye({
   const ref = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
-    const cv = ref.current;
-    if (!cv) return;
-    const ctx = cv.getContext("2d");
-    if (!ctx) return;
+    const el = ref.current;
+    if (!el) return;
+    const cv: HTMLCanvasElement = el;
+    const maybeGl = (cv.getContext("webgl", {
+      antialias: false,
+      alpha: false,
+      powerPreference: "high-performance",
+    }) || cv.getContext("experimental-webgl")) as WebGLRenderingContext | null;
+    if (!maybeGl) {
+      console.warn("TextEye: WebGL is not available");
+      return;
+    }
+    const gl: WebGLRenderingContext = maybeGl;
 
+    const sh = (type: number, src: string) => {
+      const s = gl.createShader(type)!;
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+        console.error(gl.getShaderInfoLog(s));
+      return s;
+    };
+    const prog = gl.createProgram()!;
+    gl.attachShader(prog, sh(gl.VERTEX_SHADER, VERT));
+    gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FRAG));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      console.error(gl.getProgramInfoLog(prog));
+      return;
+    }
+    gl.useProgram(prog);
+
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([-1, -1, 3, -1, -1, 3]),
+      gl.STATIC_DRAW,
+    ); // one big triangle
+    const aPos = gl.getAttribLocation(prog, "aPos");
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+    const U = (n: string) => gl.getUniformLocation(prog, n);
+
+    // glyph atlas (white glyphs on black), uploaded once
+    const ac = document.createElement("canvas");
+    ac.width = ACOLS * GW;
+    ac.height = AROWS * GH;
+    const ax = ac.getContext("2d")!;
+    ax.fillStyle = "#000";
+    ax.fillRect(0, 0, ac.width, ac.height);
+    ax.fillStyle = "#fff";
+    ax.font = `bold 25px ${FAM}`;
+    ax.textAlign = "center";
+    ax.textBaseline = "middle";
+    for (let i = 0; i < ATLAS.length; i++)
+      ax.fillText(
+        ATLAS[i],
+        (i % ACOLS) * GW + GW / 2,
+        Math.floor(i / ACOLS) * GH + GH / 2 + 1,
+      );
+    const atlasTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, ac);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.uniform1i(U("uAtlas"), 0);
+
+    const cellTex = gl.createTexture();
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+
+    let grid: Grid | null = null;
     let W = 0,
       H = 0,
-      dpr = 1,
       A = 1,
       cx = 0,
       cy = 0,
-      K = 1,
-      R = 1;
-    let OX = 0,
-      OY = 0;
-    let S: Built | null = null;
-    let raf = 0;
-    let resizeTimer: ReturnType<typeof setTimeout> | undefined;
-
-    const fc: Record<number, string> = {};
-    const fnt = (s: number) => fc[s] || (fc[s] = s + "px " + FAM);
-    const P = (u: number, v: number): Pt => [cx + u * A - OX, cy + v * A - OY];
-    const inOpen = (x: number, y: number, m: number) => {
-      const u = (x - cx) / A,
-        v = (y - cy) / A;
-      return Math.abs(u) < 1.03 + m && v > oU(u) - m && v < oL(u) + m;
-    };
-    const blocked = (x: number, y: number) => {
-      const u = (x - cx) / A,
-        v = (y - cy) / A,
-        au = Math.abs(u);
-      if (inOpen(x, y, 0.05)) return true;
-      if (
-        au < 1.12 &&
-        Math.abs(v - browY(u)) < 0.1 * (1 - 0.45 * Math.min(1, au)) + 0.012
-      )
-        return true;
-      return au < 1.0 && v < oU(u) + 0.03 && v > oU(u) - 0.22;
-    };
-    const metric = (x: number, y: number) =>
-      Math.hypot((x - cx) / A, (y - cy) / A / 0.56);
-
-    // ---------- layers ----------
-    function lay(w: number, h: number, ox: number, oy: number): Layer {
-      OX = ox;
-      OY = oy;
-      const c = document.createElement("canvas");
-      c.width = Math.ceil(w * dpr);
-      c.height = Math.ceil(h * dpr);
-      const x = c.getContext("2d") as Ctx;
-      x.setTransform(dpr, 0, 0, dpr, 0, 0);
-      x.textAlign = "center";
-      x.textBaseline = "middle";
-      return { c, x, w, h, ox, oy };
-    }
-    // text along a polyline, every character rotated to the path
-    function pathText(
-      c: Ctx,
-      pts: Pt[],
-      str: string,
-      sz: SzFn | number,
-      col: ColFn,
-      off = 0,
-      skip?: (x: number, y: number) => boolean,
-    ) {
-      const n = pts.length;
-      if (n < 2) return;
-      const cw = c.canvas.width / dpr,
-        ch = c.canvas.height / dpr;
-      const L = new Float32Array(n - 1);
-      let tot = 0;
-      for (let i = 0; i < n - 1; i++) {
-        L[i] = Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]);
-        tot += L[i];
-      }
-      let d = off,
-        si = 0,
-        acc = 0,
-        k = 0;
-      while (d < tot) {
-        while (si < n - 2 && acc + L[si] < d) {
-          acc += L[si];
-          si++;
-        }
-        const a = pts[si],
-          b = pts[si + 1],
-          f = L[si] ? (d - acc) / L[si] : 0;
-        const x = a[0] + (b[0] - a[0]) * f,
-          y = a[1] + (b[1] - a[1]) * f,
-          t = d / tot;
-        const s = Math.max(
-          4,
-          (typeof sz === "number" ? sz : sz(t, k, x, y)) * K,
-        );
-        if (
-          x > -20 &&
-          x < cw + 20 &&
-          y > -20 &&
-          y < ch + 20 &&
-          !(skip && skip(x, y))
-        ) {
-          const ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
-          const co = Math.cos(ang) * dpr,
-            sn = Math.sin(ang) * dpr;
-          c.setTransform(co, sn, -sn, co, x * dpr, y * dpr);
-          c.font = fnt(Math.round(s));
-          c.fillStyle = col(t, k, x, y);
-          c.fillText(str[k % str.length], 0, 0);
-        }
-        d += s * 0.6;
-        k++;
-      }
-      c.setTransform(dpr, 0, 0, dpr, 0, 0);
-    }
-    function ringFlat(
-      c: Ctx,
-      x0: number,
-      y0: number,
-      r: number,
-      str: string,
-      sz: number,
-      col: (k: number) => string,
-      ph: number,
-    ) {
-      const N = Math.max(6, Math.floor((TAU * r) / (sz * K * 0.6)));
-      for (let k = 0; k < N; k++) {
-        const a = ph + (k * TAU) / N,
-          tg = a + Math.PI / 2;
-        const co = Math.cos(tg) * dpr,
-          sn = Math.sin(tg) * dpr;
-        c.setTransform(
-          co,
-          sn,
-          -sn,
-          co,
-          (x0 + r * Math.cos(a)) * dpr,
-          (y0 + r * Math.sin(a)) * dpr,
-        );
-        c.font = fnt(Math.round(sz * K));
-        c.fillStyle = col(k);
-        c.fillText(str[k % str.length], 0, 0);
-      }
-      c.setTransform(dpr, 0, 0, dpr, 0, 0);
-    }
-    function outline(m: number, ph: number): Pt {
-      const c = Math.cos(ph),
-        sn = Math.sin(ph),
-        s = S_(c);
-      const ay = sn < 0 ? -0.5 * Math.pow(s, 0.75) : 0.36 * Math.pow(s, 0.85);
-      let w = Math.min(1, (m - 1) / 1.4);
-      w = w * w * (3 - 2 * w);
-      return P(m * c, m * (ay * (1 - w) + sn * 0.56 * w));
-    }
-
-    function build(): Built {
-      K = Math.max(0.45, Math.min(1.4, A / 400));
-      R = 1.35 * A;
-
-      // 1) background: text contours hugging the eye, sentence rows beyond, eyebrow
-      const bg = lay(W + 2 * M, H + 2 * M, -M, -M);
-      let ri = 0;
-      for (let m = 1.07; m < 2.1; m += (10 * K) / (0.5 * A), ri++) {
-        const N = 200 + Math.ceil(m * 120),
-          pts: Pt[] = [],
-          fade = Math.min(1, (m - 1) / 1.1),
-          r = ri;
-        for (let j = 0; j <= N; j++) pts.push(outline(m, (j / N) * TAU));
-        pathText(
-          bg.x,
-          pts,
-          rot(r),
-          (_t, _k, x) => 5.5 + 6 * Math.min(1, Math.abs(x + OX - cx) / A / 1.5),
-          (_t, k) => `hsl(214,32%,${34 - 14 * fade + H1(k + r * 9) * 14}%)`,
-          H1(r) * 20,
-          (x, y) => blocked(x + OX, y + OY),
-        );
-      }
-      for (
-        let y0 = -M, r = 0;
-        y0 < H + M;
-        y0 += 10 * K * (0.9 + H1(r) * 0.25), r++
-      ) {
-        const base = 6 + H1(r + 1) * 3,
-          pts: Pt[] = [],
-          dy = y0 - cy,
-          rr = r;
-        for (let x = -M; x <= W + M; x += 10) {
-          const u = (x - cx) / A;
-          pts.push([
-            x - OX,
-            y0 -
-              OY +
-              Math.sign(dy) *
-                26 *
-                K *
-                Math.exp(-u * u * 0.35) *
-                Math.exp(-Math.abs(dy) / (0.7 * A)),
-          ]);
-        }
-        pathText(
-          bg.x,
-          pts,
-          rot(rr + 3),
-          (_t, _k, x) =>
-            base + 3.5 * Math.min(1, Math.abs(x + OX - cx) / (W / 2)),
-          (_t, k, x, y) => {
-            if (H1(k * 3 + rr) > 0.94) return "hsl(205,50%,78%)";
-            const d2 = ((x + OX - cx) / A) ** 2 + ((y + OY - cy) / A) ** 2;
-            return `hsl(214,35%,${14 + 24 * Math.exp(-d2) + H1(k + rr * 9) * 12}%)`;
-          },
-          H1(rr) * 30,
-          (x, y) => blocked(x + OX, y + OY) || metric(x + OX, y + OY) < 2.0,
-        );
-      }
-      for (let q = -2; q <= 2; q++) {
-        const pts: Pt[] = [];
-        for (let u = -1.1; u <= 1.1001; u += 0.03)
-          pts.push(P(u, browY(u) + q * 0.032 * (1 - 0.4 * Math.abs(u))));
-        pathText(
-          bg.x,
-          pts,
-          rot(q + 9),
-          (t) => 10 + 5 * (1 - Math.abs(2 * t - 1)),
-          (_t, k) => `hsl(214,25%,${44 + H1(k + q * 31) * 28}%)`,
-          q * 4,
-        );
-      }
-
-      // 2) sclera: a big sphere of dense horizontal text lines, gently bowed by 3D
-      const scl = lay(2 * R, 2 * R, cx - R, cy - R);
-      const cr = Math.cos(0.07),
-        sr = Math.sin(0.07);
-      for (let i = 0, lat = -0.7; lat < 0.7; lat += (8.5 * K) / R, i++) {
-        const pts: Pt[] = [];
-        for (let j = 0; j <= 100; j++) {
-          const lon = -1.45 + (j * 2.9) / 100,
-            x = Math.cos(lat) * Math.sin(lon),
-            y = Math.sin(lat);
-          pts.push([R + R * (x * cr - y * sr), R + R * (x * sr + y * cr)]);
-        }
-        const bs = 7 + H1(i + 3) * 3.5;
-        const zf = (x: number, y: number) =>
-          Math.sqrt(Math.max(0, 1 - ((x - R) / R) ** 2 - ((y - R) / R) ** 2));
-        pathText(
-          scl.x,
-          pts,
-          rot(i + 40),
-          (_t, _k, x, y) => bs * (0.5 + 0.5 * Math.sqrt(zf(x, y))),
-          (_t, k, x, y) => {
-            const u = (x - R) / A,
-              v = (y - R) / A,
-              z = zf(x, y);
-            const f = Math.min(1, Math.min(v - oU(u), oL(u) - v) / 0.12);
-            const l = Math.min(
-              97,
-              (46 + 48 * Math.pow(z, 0.8) + H1(k + i * 13) * 10) *
-                (0.55 + 0.45 * f),
-            );
-            if (Math.abs(u) > 0.45 && H1(((k / 7) | 0) * 3 + i * 11) > 0.93)
-              return "hsl(2,65%,52%)"; // veins
-            return u < -0.82
-              ? `hsl(350,40%,${l * 0.8}%)`
-              : `hsl(212,14%,${l}%)`;
-          },
-          H1(i) * 25,
-        );
-      }
-
-      // 3) iris: 5 bands x 2 concentric word rings, dark limbal ring, glow, pupil
-      const IS = 1.04 * A,
-        rp = 0.19 * A,
-        r0 = rp + 0.02 * A,
-        r1 = 0.44 * A;
-      const bands: Layer[] = [];
-      for (let b = 0; b < 5; b++) {
-        const l = lay(IS, IS, 0, 0);
-        for (let q = 0; q < 2; q++) {
-          const rad = r0 + ((r1 - r0) * (b * 2 + q + 0.5)) / 10;
-          ringFlat(
-            l.x,
-            IS / 2,
-            IS / 2,
-            rad,
-            IW[b],
-            8 + b * 0.8,
-            (k) =>
-              H1(k + b * 50) > 0.92
-                ? "hsl(180,90%,86%)"
-                : `hsl(${175 + (50 * b) / 4 + (k % 7) * 3},82%,${(68 - 11 * b) * (0.7 + 0.3 * Math.sin(k * 0.4 + b))}%)`,
-            q * 1.7 + b,
-          );
-        }
-        bands.push(l);
-      }
-      const limb = lay(IS, IS, 0, 0);
-      [0.455, 0.47, 0.485].forEach((rr, i) =>
-        ringFlat(
-          limb.x,
-          IS / 2,
-          IS / 2,
-          rr * A,
-          "# ",
-          9,
-          () => `hsl(${222 + i * 2},55%,${22 - i * 3}%)`,
-          0,
-        ),
-      );
-      const glow = lay(IS, IS, 0, 0);
-      glow.ok = "filter" in glow.x; // canvas blur is missing in some browsers (Safari)
-      if (glow.ok) {
-        const gx = glow.x as Ctx & { filter: string };
-        gx.filter = "blur(7px)";
-        bands.forEach((b) => gx.drawImage(b.c, 0, 0, IS, IS));
-        gx.filter = "none";
-      }
-      const PS = 0.44 * A,
-        pup = lay(PS, PS, 0, 0);
-      for (let rr = 0.012 * A; rr < rp; rr += 7 * K)
-        ringFlat(
-          pup.x,
-          PS / 2,
-          PS / 2,
-          rr,
-          "0@O",
-          6,
-          (k) => `hsl(235,35%,${7 + H1(k) * 9}%)`,
-          rr,
-        );
-
-      // 4) eyelid skin (upper slides down on blink), lower lid skin
-      const upT = lay(2.2 * A, 1.7 * A, cx - 1.1 * A, cy - 0.8 * A);
-      const n1 = Math.ceil((0.95 * A) / (8.5 * K));
-      for (let j = 0; j <= n1; j++) {
-        const f = (1.6 * j) / n1,
-          pts: Pt[] = [];
-        for (let u = -0.96; u <= 0.9601; u += 0.03)
-          pts.push(P(u, oU(u) + (cL(u) - oU(u)) * f));
-        pathText(
-          upT.x,
-          pts,
-          rot(j + 5),
-          (_t, _k, x) => 9 + 2 * (1 - Math.abs((x + OX - cx) / A)),
-          (_t, k, x) =>
-            `hsl(214,30%,${(26 + 14 * (j % 3) + H1(k + j * 7) * 12) * (0.5 + 0.5 * Math.sqrt(S_((x + OX - cx) / A)))}%)`,
-          j * 3,
-        );
-      }
-      const loT = lay(2.2 * A, 0.7 * A, cx - 1.1 * A, cy - 0.1 * A);
-      const n2 = Math.ceil((0.5 * A) / (8.5 * K));
-      for (let j = 0; j <= n2; j++) {
-        const f = (2.2 * j) / n2,
-          pts: Pt[] = [];
-        for (let u = -0.96; u <= 0.9601; u += 0.03)
-          pts.push(P(u, oL(u) + (cL(u) - oL(u)) * f));
-        pathText(
-          loT.x,
-          pts,
-          rot(j + 11),
-          9,
-          (_t, k, x) =>
-            `hsl(214,30%,${(28 + 12 * (j % 3) + H1(k + j * 5) * 12) * (0.5 + 0.5 * Math.sqrt(S_((x + OX - cx) / A)))}%)`,
-          j * 2,
-        );
-      }
-
-      // 5) rims (bright text outlines of the lids) and lashes (protruding text)
-      const rim = (
-        l: Layer,
-        fn: (u: number) => number,
-        offs: number[],
-        lum: number,
-      ) =>
-        offs.forEach((o, q) => {
-          const pts: Pt[] = [];
-          for (let u = -1; u <= 1.0001; u += 0.025) pts.push(P(u, fn(u) + o));
-          pathText(
-            l.x,
-            pts,
-            rot(77 + q),
-            (t) => 9 + 2 * (1 - Math.abs(2 * t - 1)),
-            (_t, k) => `hsl(208,22%,${lum - q * 12 + H1(k + q) * 14}%)`,
-            q * 3,
-          );
-        });
-      const rimU = lay(2.3 * A, 0.85 * A, cx - 1.15 * A, cy - 0.6 * A);
-      rim(rimU, oU, [0, -0.014], 66);
-      const rimL = lay(2.3 * A, 0.3 * A, cx - 1.15 * A, cy + 0.2 * A);
-      rim(rimL, oL, [0], 56);
-      const lashes = (l: Layer, ref: (u: number) => number, down: number) => {
-        for (let i = 0; i < 56; i++) {
-          const u = -0.88 + i * 0.034 + (H1(i + 5) - 0.5) * 0.02,
-            a = H1(i),
-            b = H1(i + 99);
-          const sg = u < 0 ? -1 : 1,
-            base = P(u, ref(u));
-          const ang = -Math.PI / 2 + u * 0.8 + down * 1.7 * sg;
-          const Ln = A * (0.1 + 0.09 * a) * (0.55 + 0.45 * Math.sqrt(S_(u))),
-            curl = (0.3 + b * 0.5) * sg;
-          const c1: Pt = [
-            base[0] + Ln * 0.5 * Math.cos(ang),
-            base[1] + Ln * 0.5 * Math.sin(ang),
-          ];
-          const en: Pt = [
-            base[0] + Ln * Math.cos(ang + curl),
-            base[1] + Ln * Math.sin(ang + curl),
-          ];
-          const pts: Pt[] = [];
-          for (let t = 0; t <= 1.001; t += 0.125) {
-            const w = 1 - t;
-            pts.push([
-              w * w * base[0] + 2 * w * t * c1[0] + t * t * en[0],
-              w * w * base[1] + 2 * w * t * c1[1] + t * t * en[1],
-            ]);
-          }
-          pathText(
-            l.x,
-            pts,
-            "lash lash lash ",
-            (t) => 14 - 8 * t,
-            (t) => `hsl(208,25%,${74 - t * 30}%)`,
-            0,
-          );
-        }
-      };
-      const lashO = lay(2.3 * A, 1.0 * A, cx - 1.15 * A, cy - 0.9 * A);
-      lashes(lashO, oU, 0);
-      const lashC = lay(2.3 * A, 0.7 * A, cx - 1.15 * A, cy);
-      lashes(lashC, cL, 1);
-      OX = OY = 0;
-
-      const vig = ctx!.createRadialGradient(
-        cx,
-        cy,
-        A * 0.9,
-        cx,
-        cy,
-        Math.hypot(W, H) * 0.6,
-      );
-      vig.addColorStop(0, "rgba(0,0,8,0)");
-      vig.addColorStop(1, "rgba(0,0,8,0.8)");
-      return {
-        bg,
-        scl,
-        upT,
-        loT,
-        rimU,
-        rimL,
-        lashO,
-        lashC,
-        bands,
-        limb,
-        glow,
-        pup,
-        vig,
-        IS,
-        PS,
-        R,
-      };
-    }
-
-    // ---------- per-frame compositing ----------
-    function regionPath(fa: (u: number) => number, fb: (u: number) => number) {
-      ctx!.beginPath();
-      for (let u = -1; u <= 1.0001; u += 0.025) {
-        if (u < -0.99) ctx!.moveTo(cx + u * A, cy + fa(u) * A);
-        else ctx!.lineTo(cx + u * A, cy + fa(u) * A);
-      }
-      for (let u = 1; u >= -1.0001; u -= 0.025)
-        ctx!.lineTo(cx + u * A, cy + fb(u) * A);
-      ctx!.closePath();
-    }
-    // draw a layer in thin vertical strips so it follows the moving lid
-    function slices(l: Layer, dyFn: (u: number) => number, alpha: number) {
-      if (alpha < 0.02) return;
-      ctx!.globalAlpha = alpha;
-      for (let x = 0; x < l.w; x += 12) {
-        const w = Math.min(12, l.w - x),
-          u = (l.ox + x + w / 2 - cx) / A;
-        ctx!.drawImage(
-          l.c,
-          x * dpr,
-          0,
-          w * dpr,
-          l.h * dpr,
-          l.ox + x,
-          l.oy + (Math.abs(u) < 1 ? dyFn(u) * A : 0),
-          w,
-          l.h,
-        );
-      }
-      ctx!.globalAlpha = 1;
-    }
-
-    let px = 0,
-      py = 0,
-      tx = 0,
-      ty = 0,
-      mx = 0,
-      my = 0,
-      ps = 1;
-    let lastMove = -1e9,
-      nextWander = 0,
-      bs0 = -1e9,
-      nextBlink = 1500;
-
-    function frame(t: number) {
-      raf = requestAnimationFrame(frame);
-      if (!S) return;
-      const {
-        bg,
-        scl,
-        upT,
-        loT,
-        rimU,
-        rimL,
-        lashO,
-        lashC,
-        bands,
-        limb,
-        glow,
-        pup,
-        vig,
-        IS,
-        PS,
-        R,
-      } = S;
-      if (t > nextBlink) {
-        bs0 = t;
-        nextBlink =
-          t + (Math.random() < 0.2 ? 450 : 2500 + Math.random() * 4500);
-      }
-      const kk = (t - bs0) / 300;
-      let op = 1;
-      if (kk >= 0 && kk < 1)
-        op = kk < 0.35 ? 1 - kk / 0.35 : (kk - 0.35) / 0.65;
-      op = op * op * (3 - 2 * op);
-      if (t - lastMove > 3000) {
-        if (t > nextWander) {
-          tx = (Math.random() - 0.5) * 0.7;
-          ty = (Math.random() - 0.5) * 0.24;
-          nextWander = t + 1200 + Math.random() * 2000;
-        }
-        mx = cx + tx * A * 2;
-        my = cy;
-      }
-      px += (tx - px) * 0.15;
-      py += (ty - py) * 0.15;
-      ps +=
-        (0.82 +
-          0.3 * Math.min(1, Math.hypot(mx - cx, my - cy) / (1.6 * A)) -
-          ps) *
-        0.08; // pupil dilates with distance
-
-      const yaw = px * 1.35,
-        pit = py * 2.1;
-      const pcx = cx + A * Math.sin(yaw) * Math.cos(pit),
-        pcy = cy + A * Math.sin(pit);
-      const sx = Math.max(0.8, Math.cos(yaw)),
-        sy = Math.max(0.85, Math.cos(pit));
-      const up = (u: number) => cL(u) + (oU(u) - cL(u)) * op;
-      const lo = (u: number) => cL(u) + (oL(u) - cL(u)) * op;
-
-      ctx!.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx!.fillStyle = BG;
-      ctx!.fillRect(0, 0, W, H);
-      ctx!.drawImage(bg.c, -M - px * 22, -M - py * 22, bg.w, bg.h); // parallax background
-
-      if (op > 0.03) {
-        ctx!.save();
-        regionPath(up, lo);
-        ctx!.clip();
-        ctx!.drawImage(
-          scl.c,
-          cx - R + A * Math.sin(yaw) * 0.55,
-          cy - R + A * Math.sin(pit) * 0.55,
-          2 * R,
-          2 * R,
-        );
-        ctx!.fillStyle = "#02030a";
-        ctx!.beginPath();
-        ctx!.ellipse(pcx, pcy, 0.5 * A * sx, 0.5 * A * sy, 0, 0, TAU);
-        ctx!.fill();
-        for (let b = 0; b < 5; b++) {
-          // iris bands swirl in alternating directions
-          ctx!.save();
-          ctx!.translate(pcx, pcy);
-          ctx!.scale(sx, sy);
-          ctx!.rotate(t * 0.00025 * (b % 2 ? -1 : 1) * (1 + 0.2 * b));
-          ctx!.drawImage(bands[b].c, -IS / 2, -IS / 2, IS, IS);
-          ctx!.restore();
-        }
-        ctx!.save();
-        ctx!.translate(pcx, pcy);
-        ctx!.scale(sx, sy);
-        ctx!.drawImage(limb.c, -IS / 2, -IS / 2, IS, IS);
-        if (glow.ok) {
-          ctx!.globalCompositeOperation = "lighter";
-          ctx!.globalAlpha = 0.55;
-          ctx!.drawImage(glow.c, -IS / 2, -IS / 2, IS, IS);
-          ctx!.globalAlpha = 1;
-          ctx!.globalCompositeOperation = "source-over";
-        }
-        ctx!.scale(ps, ps);
-        ctx!.rotate(-t * 0.0002);
-        ctx!.drawImage(pup.c, -PS / 2, -PS / 2, PS, PS);
-        ctx!.restore();
-        const gx = pcx - 0.1 * A,
-          gy = pcy - 0.12 * A; // glint, also text
-        ctx!.textAlign = "center";
-        ctx!.textBaseline = "middle";
-        ctx!.font = fnt(Math.round(15 * K));
-        ctx!.fillStyle = "#fff";
-        ctx!.fillText("*", gx, gy);
-        ctx!.font = fnt(Math.round(9 * K));
-        ctx!.fillStyle = "#cfe";
-        ctx!.fillText("o", gx + 9 * K, gy + 5 * K);
-        ctx!.font = fnt(Math.round(12 * K));
-        ctx!.fillStyle = "#9ab";
-        ctx!.fillText(".", gx + 0.19 * A, gy + 0.17 * A);
-        ctx!.restore();
-      }
-      if (op < 0.985) {
-        // eyelid skin text slides over the eye
-        ctx!.save();
-        regionPath(oU, up);
-        ctx!.clip();
-        ctx!.drawImage(
-          upT.c,
-          upT.ox,
-          upT.oy + (up(0) - cL(0)) * A,
-          upT.w,
-          upT.h,
-        );
-        ctx!.restore();
-        ctx!.save();
-        regionPath(lo, oL);
-        ctx!.clip();
-        ctx!.drawImage(loT.c, loT.ox, loT.oy, loT.w, loT.h);
-        ctx!.restore();
-      }
-      slices(rimU, (u) => up(u) - oU(u), 1);
-      slices(rimL, (u) => lo(u) - oL(u), 1);
-      slices(lashO, (u) => up(u) - oU(u), op);
-      slices(lashC, (u) => up(u) - cL(u), 1 - op);
-      ctx!.fillStyle = vig;
-      ctx!.fillRect(0, 0, W, H);
-    }
+      dpr = 1;
+    let raf = 0,
+      resizeTimer: ReturnType<typeof setTimeout> | undefined;
 
     function size() {
-      const w = cv!.clientWidth,
-        h = cv!.clientHeight;
+      const w = cv.clientWidth,
+        h = cv.clientHeight;
       if (!w || !h) return;
-      dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
       W = w;
       H = h;
-      cv!.width = Math.round(W * dpr);
-      cv!.height = Math.round(H * dpr);
-      A = Math.min(W * 0.42, H * 0.5);
+      cv.width = Math.round(W * dpr);
+      cv.height = Math.round(H * dpr);
+      gl.viewport(0, 0, cv.width, cv.height);
+      A = Math.min(W * 0.3, H * 0.5);
+      const ex = Math.min(1.5, (W * 0.47) / A);
       cx = W / 2;
-      cy = H * 0.56;
-      mx = cx;
-      my = cy;
-      S = build();
+      cy = H * 0.6;
+      const cw = dim(Math.max(A / 58, Math.sqrt((W * H) / 30000)), 5, 16),
+        ch = cw * 2; // cap the cell count (~15k) on huge screens
+      grid = makeGrid(W, H, A, ex, cx, cy, cw, ch);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, cellTex);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA,
+        grid.cols,
+        grid.rows,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        grid.out,
+      );
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.uniform1i(U("uCells"), 1);
+      gl.uniform2f(U("uRes"), cv.width, cv.height);
+      gl.uniform2f(U("uEye"), cx * dpr, cy * dpr);
+      gl.uniform2f(U("uQ0"), grid.q0x * dpr, grid.q0y * dpr);
+      gl.uniform2f(U("uCell"), cw * dpr, ch * dpr);
+      gl.uniform2f(U("uGrid"), grid.cols, grid.rows);
+      gl.uniform1f(U("uAw"), A * ex * dpr);
+      gl.uniform3f(U("uW"), D0, D1, RK);
+    }
+
+    // ---- gaze / blink state (slow and lazy on purpose)
+    const st: St = { t: 0, op: 1, iu: 0, iv: 0, sx: 1, sy: 1, dil: 0.4 };
+    let tu = 0,
+      tv = 0,
+      mx = 0,
+      my = 0,
+      lastMove = -1e9,
+      nextWander = 0,
+      bs0 = -1e9,
+      nextBlink = 2200,
+      last = 0,
+      pulse = 0;
+    const smooth = (x: number) => x * x * (3 - 2 * x);
+
+    function frame(now: number) {
+      raf = requestAnimationFrame(frame);
+      if (!grid || now - last < 33) return; // ~30 fps keeps the CPU work light
+      const dt = Math.min(0.1, (now - last) / 1000);
+      last = now;
+
+      if (now > nextBlink) {
+        bs0 = now;
+        nextBlink =
+          now + (Math.random() < 0.18 ? 1300 : 3500 + Math.random() * 4500);
+        pulse = 1;
+      }
+      const k = now - bs0; // slow blink: 300ms close, 70ms shut, 620ms open
+      let op = 1;
+      if (k >= 0 && k < 990)
+        op =
+          k < 300 ? 1 - smooth(k / 300) : k < 370 ? 0 : smooth((k - 370) / 620);
+      if (now - lastMove > 3500) {
+        if (now > nextWander) {
+          tu = (Math.random() - 0.5) * 1.3;
+          tv = (Math.random() - 0.5) * 0.2;
+          nextWander = now + 1800 + Math.random() * 2600;
+        }
+      }
+      const f = 1 - Math.exp(-dt * 1.7); // slow easing toward the target
+      st.iu += (tu - st.iu) * f;
+      st.iv += (tv - st.iv) * f;
+      pulse = Math.max(0, pulse - dt * 0.7);
+      st.sx = 1 - 0.25 * (st.iu / 0.75) ** 2;
+      st.sy = 1 - 0.1 * (st.iv / 0.12) ** 2;
+      const far = Math.min(1, Math.hypot(mx - cx, my - cy) / (A * 2));
+      st.dil = dim(
+        0.35 + 0.3 * far + 0.25 * Math.sin(now / 2300) + 0.3 * pulse,
+        0,
+        1,
+      );
+      st.op = op;
+      st.t = now / 1000;
+
+      prepare(st);
+      const o = grid.out,
+        vg = grid.VIG;
+      for (let i = 0; i < grid.n; i++) {
+        shade(grid, i, st);
+        const v = vg[i],
+          j = i * 4;
+        o[j] = c8(CR * v);
+        o[j + 1] = c8(CG * v);
+        o[j + 2] = c8(CB * v);
+        o[j + 3] = CI;
+      }
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, cellTex);
+      gl.texSubImage2D(
+        gl.TEXTURE_2D,
+        0,
+        0,
+        0,
+        grid.cols,
+        grid.rows,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        o,
+      );
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
 
     const onMove = (e: PointerEvent) => {
       const r = cv.getBoundingClientRect();
       mx = e.clientX - r.left;
       my = e.clientY - r.top;
-      tx = Math.max(-0.36, Math.min(0.36, ((mx - cx) / A) * 0.5));
-      ty = Math.max(-0.14, Math.min(0.14, ((my - cy) / A) * 0.35));
+      tu = dim(((mx - cx) / A) * 0.45, -0.75, 0.75);
+      tv = dim(((my - cy) / A) * 0.18, -0.12, 0.12);
       lastMove = performance.now();
     };
     const onDown = () => {
@@ -757,13 +814,18 @@ export default function TextEye({
     };
     const ro = new ResizeObserver(() => {
       clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(size, 200);
+      resizeTimer = setTimeout(size, 150);
     });
+    const onLost = (e: Event) => {
+      e.preventDefault();
+      cancelAnimationFrame(raf);
+    };
 
     size();
     ro.observe(cv);
     window.addEventListener("pointermove", onMove);
     cv.addEventListener("pointerdown", onDown);
+    cv.addEventListener("webglcontextlost", onLost);
     raf = requestAnimationFrame(frame);
 
     return () => {
@@ -772,6 +834,7 @@ export default function TextEye({
       ro.disconnect();
       window.removeEventListener("pointermove", onMove);
       cv.removeEventListener("pointerdown", onDown);
+      cv.removeEventListener("webglcontextlost", onLost);
     };
   }, []);
 
@@ -783,10 +846,10 @@ export default function TextEye({
         display: "block",
         width: "100%",
         height: "100%",
-        background: BG,
+        background: "#04050a",
         ...style,
       }}
-      aria-label="A giant eye made entirely of text"
+      aria-label="A giant eye made of ASCII characters"
     />
   );
 }
