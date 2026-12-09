@@ -58,11 +58,13 @@ const hash = (i: number) => {
 // eye geometry: u across the eye width (-1..1), v vertical (units of A, down is +)
 let EX = 1.5;
 const S_ = (u: number) => Math.max(0, 1 - u * u);
-const oU = (u: number) => -0.56 * Math.pow(S_(u + 0.2 * S_(u)), 0.8) - 0.07 * u; // open upper lid
+const oU = (u: number) => -0.68 * Math.pow(S_(u + 0.2 * S_(u)), 0.8) - 0.07 * u; // open upper lid
 const oL = (u: number) =>
-  0.34 * Math.pow(S_(u - 0.12 * S_(u)), 0.95) - 0.07 * u; // open lower lid
-const cL = (u: number) => 0.18 * Math.pow(S_(u), 0.9) - 0.07 * u; // closed lid line
-const browY = (u: number) => -0.95 - 0.12 * (1 - u * u) + 0.07 * u;
+  0.42 * Math.pow(S_(u - 0.12 * S_(u)), 0.95) - 0.07 * u; // open lower lid
+const cL = (u: number) => 0.22 * Math.pow(S_(u), 0.9) - 0.07 * u; // closed lid line
+// the upper lid follows the gaze: it rises more when looking up so the iris can go high
+const lg = (iv: number) => (iv < 0 ? 0.8 * iv : 0.8 * iv);
+const browY = (u: number) => -1.02 - 0.12 * (1 - u * u) + 0.07 * u;
 
 // bulge warp: radial map screen->grid; grid cells are uniform, so on screen they are bigger near the eye centre
 const D0 = 0.62,
@@ -290,7 +292,7 @@ const lash = {
 for (let i = 0; i < NL; i++) {
   lash.ui[i] = -0.96 + ((i + 0.5) * 1.92) / NL + (hash(i + 5) - 0.5) * 0.02;
   lash.len[i] =
-    (0.12 + 0.11 * hash(i)) * (0.55 + 0.45 * Math.sqrt(S_(lash.ui[i])));
+    (0.18 + 0.14 * hash(i)) * (0.55 + 0.45 * Math.sqrt(S_(lash.ui[i])));
   lash.curl[i] = (0.25 + 0.5 * hash(i + 99)) * (lash.ui[i] < 0 ? -1 : 1);
 }
 
@@ -299,7 +301,7 @@ function prepare(st: St) {
   for (let i = 0; i < NL; i++) {
     const u = lash.ui[i],
       S = Math.sqrt(S_(u)),
-      oUv = oU(u) + 0.45 * st.iv * S;
+      oUv = oU(u) + lg(st.iv) * S;
     lash.bv[i] = cL(u) + (oUv - cL(u)) * st.op;
     const sg = u < 0 ? -1 : 1,
       a = -Math.PI / 2 + u * 0.8 + (1 - st.op) * 1.75 * sg;
@@ -347,7 +349,7 @@ function skinB(ux: number, u: number, v: number) {
     n2 = nx * nx + ny * ny,
     nz = Math.sqrt(Math.max(0, 1 - n2 * 0.8));
   let s = 0.2 + 0.34 * clamp(-0.42 * nx - 0.5 * ny + 0.75 * nz);
-  const dEye = Math.hypot(u, (v + 0.12) * 1.5);
+  const dEye = Math.hypot(u, (v + 0.1) * 1.2);
   s -= 0.2 * Math.exp(-Math.pow((dEye - 0.62) / 0.42, 2));
   s +=
     0.16 *
@@ -377,15 +379,15 @@ function shade(g: Grid, i: number, st: St) {
     h2 = g.H2[i],
     S = S_(u),
     au = Math.abs(u);
-  const oUv = oU(u) + 0.45 * st.iv * Math.sqrt(S),
-    oLv = oL(u),
-    cLv = cL(u);
+  const oUv = oU(u) + lg(st.iv) * Math.sqrt(S),
+    oLv = oL(u) + 0.3 * st.iv * Math.sqrt(S),
+    cLv = cL(u); // lower lid also shifts slightly with the gaze
   const upv = cLv + (oUv - cLv) * st.op,
     lov = cLv + (oLv - cLv) * st.op;
   if (au < 1 && v > upv && v < lov) {
     // ---- the eyeball
     const nx = u / 1.05,
-      ny = (v - 0.02) / 0.8,
+      ny = (v - 0.02) / 0.9,
       nz = Math.sqrt(Math.max(0, 1 - nx * nx - ny * ny));
     const lam = clamp(-0.3 * nx - 0.42 * ny + 0.85 * nz);
     let b = 0.14 + 0.86 * Math.pow(lam, 0.9);
@@ -479,7 +481,7 @@ function shade(g: Grid, i: number, st: St) {
       return;
     }
   }
-  if (au < 1 && v < upv + 0.05 && v > upv - 0.4) {
+  if (au < 1 && v < upv + 0.05 && v > upv - 0.55) {
     // ---- lashes
     const lc = lashHit(u, v, csy);
     if (lc >= 0) {
@@ -754,7 +756,7 @@ export default function TextEye({
       if (now - lastMove > 3500) {
         if (now > nextWander) {
           tu = (Math.random() - 0.5) * 1.3;
-          tv = (Math.random() - 0.5) * 0.2;
+          tv = dim((Math.random() - 0.6) * 0.9, -0.5, 0.2);
           nextWander = now + 1800 + Math.random() * 2600;
         }
       }
@@ -763,7 +765,7 @@ export default function TextEye({
       st.iv += (tv - st.iv) * f;
       pulse = Math.max(0, pulse - dt * 0.7);
       st.sx = 1 - 0.25 * (st.iu / 0.75) ** 2;
-      st.sy = 1 - 0.1 * (st.iv / 0.12) ** 2;
+      st.sy = 1 - 0.1 * (st.iv / 0.5) ** 2;
       const far = Math.min(1, Math.hypot(mx - cx, my - cy) / (A * 2));
       st.dil = dim(
         0.35 + 0.3 * far + 0.25 * Math.sin(now / 2300) + 0.3 * pulse,
@@ -806,7 +808,8 @@ export default function TextEye({
       mx = e.clientX - r.left;
       my = e.clientY - r.top;
       tu = dim(((mx - cx) / A) * 0.45, -0.75, 0.75);
-      tv = dim(((my - cy) / A) * 0.18, -0.12, 0.12);
+      const dy = (my - cy) / A;
+      tv = dy < 0 ? dim(dy * 0.5, -0.5, 0) : dim(dy * 0.3, 0, 0.2); // looks up further than down
       lastMove = performance.now();
     };
     const onDown = () => {
