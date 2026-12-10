@@ -206,7 +206,7 @@ export default function EyeGalaxyTransition() {
           className="absolute bottom-8 left-1/2 -translate-x-1/2 text-white/30 text-sm font-mono pointer-events-none animate-pulse"
           style={{ userSelect: "none" }}
         >
-          Click the center of the dark iris to enter
+          Click the center of the dark pupil to enter
         </div>
       )}
     </div>

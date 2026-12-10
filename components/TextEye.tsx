@@ -542,7 +542,7 @@ function shade(g: Grid, i: number, st: St) {
 }
 
 /* ===================== WebGL renderer + React component ===================== */
-const FAM = "'DejaVu Sans Mono',Menlo,Consolas,'Liberation Mono',monospace";
+const FAM = "'Space Mono', 'DejaVu Sans Mono', Menlo, Consolas, 'Liberation Mono', monospace";
 const ACOLS = 16,
   AROWS = 8,
   GW = 16,
